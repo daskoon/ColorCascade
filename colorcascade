@@ -1,0 +1,591 @@
+import React from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, collection, query, orderBy, limit, onSnapshot, writeBatch } from 'firebase/firestore';
+
+// --- Firebase Configuration ---
+// IMPORTANT: Replace with your actual Firebase project configuration.
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_AUTH_DOMAIN",
+  projectId: "YOUR_PROJECT_ID",
+  storageBucket: "YOUR_STORAGE_BUCKET",
+  messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
+  appId: "YOUR_APP_ID"
+};
+
+// --- Initialize Firebase ---
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// --- 1. PROJECT STRUCTURE & KEY CLASSES (Components) ---
+
+// Represents the main entry point of the app, handling state and navigation.
+// In Android: This would be your MainActivity.kt, managing Fragments.
+function App() {
+  const [user, setUser] = React.useState(null);
+  const [userData, setUserData] = React.useState({ level: 1, gems: 0 });
+  const [screen, setScreen] = React.useState('mainMenu'); // mainMenu, game, leaderboard
+  const [loading, setLoading] = React.useState(true);
+  const [aiLevel, setAiLevel] = React.useState(null);
+  const [isGenerating, setIsGenerating] = React.useState(false);
+
+
+  React.useEffect(() => {
+    // Listen for authentication state changes
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      if (currentUser) {
+        setUser(currentUser);
+        await fetchUserData(currentUser.uid);
+      } else {
+        setUser(null);
+        setUserData({ level: 1, gems: 0 });
+      }
+      setLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const fetchUserData = async (uid) => {
+    const userDocRef = doc(db, "users", uid);
+    const userDoc = await getDoc(userDocRef);
+    if (userDoc.exists()) {
+      setUserData(userDoc.data());
+    } else {
+      // Create a new user document if it doesn't exist
+      const newUserData = {
+        displayName: auth.currentUser.displayName,
+        level: 1,
+        gems: 10, // Welcome bonus
+        adsRemoved: false,
+      };
+      await setDoc(userDocRef, newUserData);
+      setUserData(newUserData);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    const provider = new GoogleAuthProvider();
+    try {
+      await signInWithPopup(auth, provider);
+      setScreen('mainMenu'); // Navigate back to menu after sign-in
+    } catch (error) {
+      console.error("Error signing in with Google: ", error);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+  };
+
+  const handleGameEnd = async (score) => {
+    if (user) {
+      // Update leaderboard
+      const leaderboardRef = doc(db, "leaderboard", user.uid);
+      const userDoc = await getDoc(leaderboardRef);
+      // Only update if the new score is higher
+      if (!userDoc.exists() || score > (userDoc.data().score || 0)) {
+        await setDoc(leaderboardRef, {
+          displayName: user.displayName,
+          photoURL: user.photoURL,
+          score: score,
+        });
+      }
+    }
+    setAiLevel(null); // Clear AI level after game
+    setScreen('mainMenu');
+  };
+  
+  const handlePurchaseGems = async (amount) => {
+      if (!user) return;
+      const newGems = (userData.gems || 0) + amount;
+      await setDoc(doc(db, "users", user.uid), { gems: newGems }, { merge: true });
+      setUserData(prev => ({...prev, gems: newGems}));
+      // In a real app, this would be triggered after a successful Google Play Billing flow.
+      alert(`${amount} gems added!`);
+  }
+
+  const handleRemoveAds = async () => {
+      if (!user) return;
+      await setDoc(doc(db, "users", user.uid), { adsRemoved: true }, { merge: true });
+      setUserData(prev => ({...prev, adsRemoved: true}));
+      alert("Ads have been removed permanently!");
+  }
+  
+  const generateAiLevel = async () => {
+      setIsGenerating(true);
+      const prompt = `Create a challenging 8x8 grid for a block matching game. The colors are red, blue, green, yellow, purple. Represent them as hex codes: '#ef4444', '#3b82f6', '#22c55e', '#eab308', '#a855f7'. Return a JSON array of 8 arrays, where each inner array has 8 hex code strings. Make the layout interesting, with potential for combos, but not too easy.`;
+      
+      try {
+        let chatHistory = [];
+        chatHistory.push({ role: "user", parts: [{ text: prompt }] });
+        const payload = { contents: chatHistory };
+        const apiKey = "" 
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+        const response = await fetch(apiUrl, {
+                   method: 'POST',
+                   headers: { 'Content-Type': 'application/json' },
+                   body: JSON.stringify(payload)
+               });
+        const result = await response.json();
+        if (result.candidates && result.candidates.length > 0 &&
+            result.candidates[0].content && result.candidates[0].content.parts &&
+            result.candidates[0].content.parts.length > 0) {
+          const text = result.candidates[0].content.parts[0].text;
+          const cleanedText = text.replace(/```json|```/g, '').trim();
+          const parsedGrid = JSON.parse(cleanedText);
+          setAiLevel(parsedGrid);
+          setScreen('game');
+        } else {
+          alert("Could not generate AI level. Please try again.");
+        }
+      } catch (error) {
+          console.error("Error generating AI level:", error);
+          alert("An error occurred while generating the level.");
+      } finally {
+          setIsGenerating(false);
+      }
+  };
+
+
+  if (loading) {
+    return <div className="flex items-center justify-center h-screen bg-gray-900 text-white">Loading...</div>;
+  }
+
+  const renderScreen = () => {
+    switch (screen) {
+      case 'game':
+        return <GameScreen onGameEnd={handleGameEnd} userData={userData} aiLevel={aiLevel} />;
+      case 'leaderboard':
+        return <LeaderboardScreen onBack={() => setScreen('mainMenu')} />;
+      default:
+        return (
+          <MainMenu
+            user={user}
+            userData={userData}
+            onPlay={() => setScreen('game')}
+            onShowLeaderboard={() => setScreen('leaderboard')}
+            onSignIn={handleGoogleSignIn}
+            onSignOut={handleSignOut}
+            onPurchaseGems={handlePurchaseGems}
+            onRemoveAds={handleRemoveAds}
+            onGenerateAiLevel={generateAiLevel}
+            isGenerating={isGenerating}
+          />
+        );
+    }
+  };
+
+  return (
+    <div className="bg-gray-900 text-white min-h-screen font-sans">
+      <div className="container mx-auto p-4 max-w-md">
+        {renderScreen()}
+      </div>
+    </div>
+  );
+}
+
+// --- Main Menu Component ---
+// In Android: MainMenuFragment.kt
+function MainMenu({ user, userData, onPlay, onShowLeaderboard, onSignIn, onSignOut, onPurchaseGems, onRemoveAds, onGenerateAiLevel, isGenerating }) {
+  return (
+    <div className="flex flex-col items-center justify-center h-screen text-center">
+      <h1 className="text-6xl font-bold text-cyan-400 mb-2 animate-pulse">Color</h1>
+      <h1 className="text-7xl font-bold text-pink-500 mb-8 animate-pulse">Cascade</h1>
+
+      {user ? (
+        <div className="mb-6 text-lg">
+          <p>Welcome, <span className="font-bold text-yellow-400">{user.displayName}</span></p>
+          <p>Level: {userData.level} | Gems: {userData.gems}</p>
+        </div>
+      ) : (
+        <p className="mb-6">Sign in to save progress and compete!</p>
+      )}
+
+      <button onClick={onPlay} className="bg-green-500 hover:bg-green-600 text-white font-bold py-4 px-8 rounded-full text-2xl w-full mb-4 shadow-lg transform hover:scale-105 transition-transform">
+        Play Random
+      </button>
+      <button onClick={onGenerateAiLevel} disabled={isGenerating} className="bg-teal-500 hover:bg-teal-600 text-white font-bold py-3 px-6 rounded-full text-xl w-full mb-4 shadow-lg transform hover:scale-105 transition-transform disabled:opacity-50 disabled:cursor-not-allowed">
+        {isGenerating ? 'Generating...' : '✨ Generate Puzzle'}
+      </button>
+      <button onClick={onShowLeaderboard} className="bg-blue-500 hover:bg-blue-600 text-white font-bold py-3 px-6 rounded-full text-xl w-full mb-4 shadow-lg transform hover:scale-105 transition-transform">
+        Leaderboard
+      </button>
+      
+      <div className="mt-8">
+        <h3 className="text-xl font-semibold mb-2 text-yellow-300">Store</h3>
+        <div className="grid grid-cols-2 gap-4">
+            <button onClick={() => onPurchaseGems(50)} className="bg-purple-600 hover:bg-purple-700 p-3 rounded-lg">Buy 50 Gems</button>
+            <button onClick={() => onPurchaseGems(200)} className="bg-purple-600 hover:bg-purple-700 p-3 rounded-lg">Buy 200 Gems</button>
+            {!userData.adsRemoved && (
+                 <button onClick={onRemoveAds} className="col-span-2 bg-red-600 hover:bg-red-700 p-3 rounded-lg">Remove Ads</button>
+            )}
+        </div>
+      </div>
+
+      <div className="absolute bottom-4 right-4">
+        {user ? (
+          <button onClick={onSignOut} className="bg-gray-700 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-lg">
+            Sign Out
+          </button>
+        ) : (
+          <button onClick={onSignIn} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-lg">
+            Sign In with Google
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// --- Game Screen Component ---
+// In Android: GameFragment.kt, GameView.kt, GameLogic.kt
+const GRID_SIZE = 8;
+const COLORS = ['#ef4444', '#3b82f6', '#22c55e', '#eab308', '#a855f7']; // red, blue, green, yellow, purple
+
+function GameOverScreen({ score, onBack }) {
+    const [message, setMessage] = React.useState('');
+    const [isLoading, setIsLoading] = React.useState(true);
+
+    React.useEffect(() => {
+        const getAiEncouragement = async () => {
+            const prompt = `The player just finished a game of 'Color Cascade' with a score of ${score}. Give them a short, fun, and encouraging message. Be witty or congratulatory. Max 2 sentences.`;
+            try {
+                let chatHistory = [];
+                chatHistory.push({ role: "user", parts: [{ text: prompt }] });
+                const payload = { contents: chatHistory };
+                const apiKey = "" 
+                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+                const response = await fetch(apiUrl, {
+                           method: 'POST',
+                           headers: { 'Content-Type': 'application/json' },
+                           body: JSON.stringify(payload)
+                       });
+                const result = await response.json();
+                if (result.candidates && result.candidates.length > 0 &&
+                    result.candidates[0].content && result.candidates[0].content.parts &&
+                    result.candidates[0].content.parts.length > 0) {
+                  const text = result.candidates[0].content.parts[0].text;
+                  setMessage(text);
+                } else {
+                  setMessage("Great game! Try to beat your score next time.");
+                }
+            } catch (error) {
+                console.error("Error fetching AI encouragement:", error);
+                setMessage("Awesome job! Ready for another round?");
+            } finally {
+                setIsLoading(false);
+            }
+        };
+
+        getAiEncouragement();
+    }, [score]);
+
+    return (
+        <div className="flex flex-col items-center justify-center h-screen text-center">
+            <h2 className="text-4xl font-bold mb-4">Game Over!</h2>
+            <p className="text-2xl mb-4">Final Score: <span className="text-yellow-400">{score}</span></p>
+            <div className="h-20 flex items-center justify-center">
+                {isLoading ? (
+                    <p className="text-lg italic">✨ Thinking of some encouraging words...</p>
+                ) : (
+                    <p className="text-lg italic text-cyan-300 p-4">"{message}"</p>
+                )}
+            </div>
+            <button onClick={onBack} className="bg-green-500 hover:bg-green-600 text-white font-bold py-3 px-6 rounded-full text-xl mt-4">
+                Back to Menu
+            </button>
+        </div>
+    );
+}
+
+
+function GameScreen({ onGameEnd, userData, aiLevel }) {
+  const [grid, setGrid] = React.useState([]);
+  const [score, setScore] = React.useState(0);
+  const [moves, setMoves] = React.useState(20);
+  const [frenzyMultiplier, setFrenzyMultiplier] = React.useState(1);
+  const frenzyTimeoutRef = React.useRef(null);
+  const [isGameOver, setIsGameOver] = React.useState(false);
+
+  React.useEffect(() => {
+    setGrid(aiLevel || generateGrid());
+  }, [aiLevel]);
+  
+  const generateGrid = () => {
+    return Array.from({ length: GRID_SIZE }, () =>
+      Array.from({ length: GRID_SIZE }, () => COLORS[Math.floor(Math.random() * COLORS.length)])
+    );
+  };
+
+  const handleBlockClick = (r, c) => {
+    if (moves <= 0 || isGameOver) return;
+
+    const color = grid[r][c];
+    if (!color) return;
+
+    const matched = findMatches(r, c, color);
+
+    if (matched.length < 2) return;
+    
+    // --- Core Game Logic ---
+    const newGrid = grid.map(row => [...row]);
+    let points = matched.length * 10 * frenzyMultiplier;
+    
+    // Bonus for larger matches
+    if (matched.length > 4) points *= 2; 
+
+    matched.forEach(({ r, c }) => newGrid[r][c] = null);
+
+    const droppedGrid = dropBlocks(newGrid);
+    const finalGrid = fillEmptyBlocks(droppedGrid);
+    
+    setGrid(finalGrid);
+    setScore(prev => prev + points);
+    const newMoves = moves - 1;
+    setMoves(newMoves);
+
+    if (newMoves <= 0) {
+        setIsGameOver(true);
+    }
+    
+    // Frenzy Mode Logic
+    setFrenzyMultiplier(prev => Math.min(prev + 1, 5));
+    clearTimeout(frenzyTimeoutRef.current);
+    frenzyTimeoutRef.current = setTimeout(() => setFrenzyMultiplier(1), 2000);
+  };
+  
+  const findMatches = (r, c, color) => {
+    const stack = [{ r, c }];
+    const visited = new Set([`${r},${c}`]);
+    const matched = [];
+
+    while (stack.length > 0) {
+      const { r, c } = stack.pop();
+      matched.push({ r, c });
+
+      [[0, 1], [0, -1], [1, 0], [-1, 0]].forEach(([dr, dc]) => {
+        const nr = r + dr;
+        const nc = c + dc;
+
+        if (
+          nr >= 0 && nr < GRID_SIZE && nc >= 0 && nc < GRID_SIZE &&
+          grid[nr][nc] === color && !visited.has(`${nr},${nc}`)
+        ) {
+          visited.add(`${nr},${nc}`);
+          stack.push({ r: nr, c: nc });
+        }
+      });
+    }
+    return matched;
+  };
+
+  const dropBlocks = (g) => {
+    const newGrid = g.map(row => [...row]);
+    for (let c = 0; c < GRID_SIZE; c++) {
+      let writeRow = GRID_SIZE - 1;
+      for (let r = GRID_SIZE - 1; r >= 0; r--) {
+        if (newGrid[r][c]) {
+          [newGrid[writeRow][c], newGrid[r][c]] = [newGrid[r][c], newGrid[writeRow][c]];
+          writeRow--;
+        }
+      }
+    }
+    return newGrid;
+  };
+
+  const fillEmptyBlocks = (g) => {
+    return g.map(row => row.map(cell => cell || COLORS[Math.floor(Math.random() * COLORS.length)]));
+  };
+  
+  if (isGameOver) {
+    return <GameOverScreen score={score} onBack={() => onGameEnd(score)} />;
+  }
+
+  return (
+    <div>
+      <div className="flex justify-between items-center mb-4 p-4 bg-gray-800 rounded-lg">
+        <div>
+          <div className="text-2xl font-bold">Score: <span className="text-yellow-400">{score}</span></div>
+          <div className="text-lg">Moves: <span className="text-cyan-400">{moves}</span></div>
+        </div>
+        {frenzyMultiplier > 1 && (
+            <div className="text-2xl font-bold text-pink-500 animate-bounce">FRENZY x{frenzyMultiplier}!</div>
+        )}
+      </div>
+      
+      {/* --- Ad Integration: Banner Ad --- */}
+      {!userData.adsRemoved && <AdManager type="banner" />}
+
+      <div className="grid grid-cols-8 gap-1 bg-gray-700 p-2 rounded-lg">
+        {grid.map((row, r) =>
+          row.map((color, c) => (
+            <div
+              key={`${r}-${c}`}
+              onClick={() => handleBlockClick(r, c)}
+              className="w-full aspect-square rounded-md cursor-pointer transform hover:scale-110 transition-transform"
+              style={{ backgroundColor: color || 'transparent', boxShadow: color ? `0 0 10px ${color}` : 'none' }}
+            />
+          ))
+        )}
+      </div>
+      
+      {/* --- Ad Integration: Rewarded Ad Button --- */}
+      {!userData.adsRemoved && (
+        <div className="mt-4">
+            <AdManager type="rewarded" onReward={() => setMoves(m => m + 5)} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+// --- Leaderboard Component ---
+// In Android: LeaderboardFragment.kt, LeaderboardAdapter.kt
+function LeaderboardScreen({ onBack }) {
+  const [leaderboard, setLeaderboard] = React.useState([]);
+  const [loading, setLoading] = React.useState(true);
+
+  React.useEffect(() => {
+    const q = query(collection(db, "leaderboard"), orderBy("score", "desc"), limit(10));
+    
+    // --- Firebase Integration: Real-time listener ---
+    const unsubscribe = onSnapshot(q, (querySnapshot) => {
+      const scores = [];
+      querySnapshot.forEach((doc) => {
+        scores.push({ id: doc.id, ...doc.data() });
+      });
+      setLeaderboard(scores);
+      setLoading(false);
+    }, (error) => {
+        console.error("Error fetching leaderboard: ", error);
+        setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  return (
+    <div>
+      <div className="flex justify-between items-center mb-6">
+        <h2 className="text-4xl font-bold text-cyan-400">Leaderboard</h2>
+        <button onClick={onBack} className="bg-gray-700 hover:bg-gray-600 font-bold py-2 px-4 rounded-lg">
+          Back
+        </button>
+      </div>
+      {loading ? (
+        <p>Loading...</p>
+      ) : (
+        <ul className="space-y-3">
+          {leaderboard.map((entry, index) => (
+            <li key={entry.id} className="flex items-center justify-between bg-gray-800 p-3 rounded-lg shadow-md">
+              <div className="flex items-center">
+                <span className="text-xl font-bold w-8">{index + 1}.</span>
+                <img src={entry.photoURL || `https://placehold.co/40x40/2d3748/e2e8f0?text=${entry.displayName[0]}`} alt={entry.displayName} className="w-10 h-10 rounded-full mr-4" />
+                <span className="text-lg">{entry.displayName}</span>
+              </div>
+              <span className="text-xl font-bold text-yellow-400">{entry.score}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// --- 4. Ad Integration (Conceptual) ---
+// In Android: A dedicated AdManager.kt class using the Google Mobile Ads SDK.
+function AdManager({ type, onReward }) {
+  const showRewardedAd = () => {
+    // In a real app: MobileAds.rewardedAd.show(...)
+    if (window.confirm("Watch an ad to get 5 extra moves?")) {
+      onReward();
+    }
+  };
+
+  if (type === 'banner') {
+    return (
+      <div className="w-full h-14 bg-gray-600 flex items-center justify-center text-sm text-gray-400 rounded-md mb-4">
+        Banner Ad Placeholder
+      </div>
+    );
+  }
+
+  if (type === 'rewarded') {
+    return (
+      <button onClick={showRewardedAd} className="bg-yellow-500 hover:bg-yellow-600 text-black font-bold py-3 px-6 rounded-full w-full mt-4">
+        Watch Ad for +5 Moves
+      </button>
+    );
+  }
+  
+  // Interstitial ads would be called programmatically, e.g., after a game ends.
+  // showInterstitialAd();
+
+  return null;
+}
+
+// --- 5. build.gradle Configuration (Conceptual Markdown) ---
+const BuildGradleConfig = () => (
+  <div className="bg-gray-800 p-4 rounded-lg mt-8 text-left text-sm whitespace-pre-wrap font-mono">
+    <h3 className="text-lg font-bold text-yellow-300 mb-2">// app/build.gradle.kts</h3>
+    <p>
+      {`
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    // Add the Google services plugin
+    id("com.google.gms.google-services")
+}
+
+android {
+    namespace = "com.example.colorcascade"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.example.colorcascade"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            // AAB export requires ProGuard rules for Firebase, Ads, etc.
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // You would configure your signing key for AAB export here
+            // signingConfig = signingConfigs.getByName("release")
+        }
+    }
+}
+
+dependencies {
+    // Firebase Bill of Materials (BoM) - Recommended
+    implementation(platform("com.google.firebase:firebase-bom:33.1.0"))
+
+    // Firebase SDKs
+    implementation("com.google.firebase:firebase-auth-ktx")
+    implementation("com.google.firebase:firebase-firestore-ktx")
+    
+    // Google Play Services for Auth (for Google Sign-In)
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
+
+    // Google Mobile Ads SDK (for monetization)
+    implementation("com.google.android.gms:play-services-ads:23.1.0")
+    
+    // Other standard Android dependencies...
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+}
+      `}
+    </p>
+  </div>
+);
+
+export default App;
